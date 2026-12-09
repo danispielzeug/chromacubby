@@ -44,12 +44,21 @@ jobs:
         with:
           workspaces: upstream -> target
           cache-on-failure: true
+          cache-workspace-crates: true
+          shared-key: chromacubby-release
       - name: Audit the locked Windows dependency closure
         working-directory: upstream
         run: |
           cargo +1.97.1 metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --no-default-features --features provider-host,sevenz,windows-cleanup | Set-Content -Encoding utf8 cargo-metadata.json
           if ($LASTEXITCODE) { throw 'Could not resolve locked Windows dependencies' }
           python scripts/package-chromacubby.py audit --metadata cargo-metadata.json
+      - name: Archive the exact matching source and dependencies
+        working-directory: upstream
+        run: |
+          cargo +1.97.1 vendor --locked --versioned-dirs target/chromacubby-vendor | Set-Content -Encoding utf8 target/chromacubby-vendor.toml
+          if ($LASTEXITCODE) { throw 'Could not vendor the locked Cargo packages' }
+          python scripts/package-chromacubby.py source --vendor target/chromacubby-vendor --config target/chromacubby-vendor.toml
+          if ($LASTEXITCODE) { throw 'Corresponding source archive failed' }
       - name: Build Windows x64 binaries
         working-directory: upstream
         run: |
@@ -82,13 +91,9 @@ jobs:
           assert module and kernel.FindResourceW(module, 1, 14), 'Missing taskbar icon resource'
           '@ | python - $test
           if ($LASTEXITCODE) { throw 'Packaged executable verification failed' }
-      - name: Archive the exact matching source and dependencies
+      - name: Generate the release checksums
         working-directory: upstream
         run: |
-          cargo +1.97.1 vendor --locked --versioned-dirs target/chromacubby-vendor | Set-Content -Encoding utf8 target/chromacubby-vendor.toml
-          if ($LASTEXITCODE) { throw 'Could not vendor the locked Cargo packages' }
-          python scripts/package-chromacubby.py source --vendor target/chromacubby-vendor --config target/chromacubby-vendor.toml
-          if ($LASTEXITCODE) { throw 'Corresponding source archive failed' }
           Get-ChildItem target/chromacubby-release/*.zip | ForEach-Object {
             "$((Get-FileHash $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
           } | Set-Content -Encoding ascii target/chromacubby-release/SHA256SUMS.txt
