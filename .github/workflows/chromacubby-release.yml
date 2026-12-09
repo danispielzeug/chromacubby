@@ -1,0 +1,123 @@
+name: Prepare ChromaCubby release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      ATLAS_RELEASE_VERSION: 0.1.0
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: neondeex/atlas-filemanager
+          ref: b85267c412584fd68a61f0539a4d2856c73da232
+          path: upstream
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.97.1'
+      - name: Apply the public fork and remove upstream-only artwork
+        working-directory: upstream
+        run: |
+          $overlay = '../chromacubby-overlay.zip'
+          $expected = (Get-Content '../chromacubby-overlay.sha256' -Raw).Trim()
+          if ((Get-FileHash -LiteralPath $overlay).Hash -ne $expected) { throw 'Source overlay checksum mismatch' }
+          Expand-Archive -LiteralPath $overlay -DestinationPath . -Force
+          Copy-Item ../.github/workflows/chromacubby-release.yml scripts/chromacubby-release.yml -Force
+          python scripts/package-chromacubby.py prepare
+          if ($LASTEXITCODE) { throw 'Source and artwork preparation failed' }
+          python scripts/generate-third-party.py --verify-release --scope desktop
+          if ($LASTEXITCODE) { throw 'Third-party notice verification failed' }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream -> target
+          cache-on-failure: true
+      - name: Audit the locked Windows dependency closure
+        working-directory: upstream
+        run: |
+          cargo +1.97.1 metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --no-default-features --features provider-host,sevenz,windows-cleanup | Set-Content -Encoding utf8 cargo-metadata.json
+          if ($LASTEXITCODE) { throw 'Could not resolve locked Windows dependencies' }
+          python scripts/package-chromacubby.py audit --metadata cargo-metadata.json
+      - name: Build Windows x64 binaries
+        working-directory: upstream
+        run: |
+          cargo +1.97.1 build --release --locked --no-default-features --features provider-host,sevenz,windows-cleanup --config 'profile.release.package.atlas-ui.codegen-units=16' -p atlas -p atlas-search-service -p atlas-cloud-extension -p atlas-icon-extension
+          if ($LASTEXITCODE) { throw 'Build failed' }
+      - name: Verify the portable ZIP and the Windows icon
+        working-directory: upstream
+        run: |
+          python scripts/package-chromacubby.py portable --metadata cargo-metadata.json
+          if ($LASTEXITCODE) { throw 'ZIP package or license audit failed' }
+          $test = Join-Path $env:RUNNER_TEMP 'chromacubby-smoke'
+          Expand-Archive -LiteralPath target/chromacubby-release/ChromaCubby-0.1.0-windows-x64-portable.zip -DestinationPath $test
+          @'
+          import ctypes
+          import pathlib
+          import subprocess
+          import sys
+
+          folder = pathlib.Path(sys.argv[1])
+          exe = folder / 'ChromaCubby.exe'
+          result = subprocess.run([exe, '--version'], check=True, capture_output=True, text=True, timeout=30)
+          assert result.stdout.strip() == 'ChromaCubby 0.1.0', result
+          assert not list(folder.glob('*.dll')) and not (folder / 'data').exists()
+          kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+          kernel.LoadLibraryExW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint]
+          kernel.LoadLibraryExW.restype = ctypes.c_void_p
+          kernel.FindResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+          kernel.FindResourceW.restype = ctypes.c_void_p
+          module = kernel.LoadLibraryExW(str(exe), None, 2)
+          assert module and kernel.FindResourceW(module, 1, 14), 'Missing taskbar icon resource'
+          '@ | python - $test
+          if ($LASTEXITCODE) { throw 'Packaged executable verification failed' }
+      - name: Archive the exact matching source and dependencies
+        working-directory: upstream
+        run: |
+          cargo +1.97.1 vendor --locked --versioned-dirs target/chromacubby-vendor | Set-Content -Encoding utf8 target/chromacubby-vendor.toml
+          if ($LASTEXITCODE) { throw 'Could not vendor the locked Cargo packages' }
+          python scripts/package-chromacubby.py source --vendor target/chromacubby-vendor --config target/chromacubby-vendor.toml
+          if ($LASTEXITCODE) { throw 'Corresponding source archive failed' }
+          Get-ChildItem target/chromacubby-release/*.zip | ForEach-Object {
+            "$((Get-FileHash $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content -Encoding ascii target/chromacubby-release/SHA256SUMS.txt
+      - name: Check preset persistence and name validation
+        working-directory: upstream
+        run: cargo +1.97.1 test --locked --release -p atlas-model --lib folder_color
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chromacubby-release-assets
+          path: upstream/target/chromacubby-release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  stage:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: chromacubby-release-assets
+          path: release-assets
+      - name: Create a draft release with the verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release-assets && sha256sum --check SHA256SUMS.txt)
+          gh release create v0.1.0 release-assets/* --target "$GITHUB_SHA" --title 'ChromaCubby 0.1.0' --draft --prerelease --notes-file README.md
